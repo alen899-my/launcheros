@@ -809,7 +809,7 @@ async function getWindowsPorts() {
   const portsList = [];
   try {
     const procMap = new Map();
-    const { stdout: tlOut } = await execFileAsync('tasklist', ['/FO', 'CSV', '/NH'], { timeout: 3000 });
+    const { stdout: tlOut } = await execFileAsync('tasklist', ['/FO', 'CSV', '/NH'], { timeout: 8000 });
     const tlLines = tlOut.split(/\r?\n/);
     for (const line of tlLines) {
       const m = line.match(/"([^"]+)"/g);
@@ -821,7 +821,7 @@ async function getWindowsPorts() {
       }
     }
 
-    const { stdout: nsOut } = await execFileAsync('netstat', ['-ano'], { timeout: 3000 });
+    const { stdout: nsOut } = await execFileAsync('netstat', ['-ano'], { timeout: 8000 });
     const nsLines = nsOut.split(/\r?\n/);
     for (const line of nsLines) {
       const trimmed = line.trim();
