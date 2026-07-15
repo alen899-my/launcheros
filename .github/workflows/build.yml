@@ -17,16 +17,12 @@ jobs:
         with:
           node-version: 20
 
-      - name: Enable VC tools for node-gyp
-        uses: ilammy/msvc-dev-cmd@v1
-
-      - name: Install dependencies (skip postinstall)
-        run: npm ci --ignore-scripts
-
-      - name: Rebuild native modules for Electron
-        run: npx electron-rebuild -f -w node-pty
-        env:
-          npm_config_build_from_source: true
+      - name: Install deps & rebuild native modules
+        shell: cmd
+        run: |
+          for /f "usebackq delims=" %%i in (`vswhere -latest -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64
+          call npm ci --ignore-scripts
+          call npx electron-rebuild -f -w node-pty
 
       - name: Build for Windows
         run: npx electron-builder --win
