@@ -17,12 +17,8 @@ jobs:
         with:
           node-version: 20
 
-      - name: Install deps & rebuild native modules
-        shell: cmd
-        run: |
-          for /f "usebackq delims=" %%i in (`vswhere -latest -property installationPath`) do call "%%i\Common7\Tools\VsDevCmd.bat" -arch=amd64 -host_arch=amd64
-          call npm ci --ignore-scripts
-          call npx electron-rebuild -f -w node-pty
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
 
       - name: Build for Windows
         run: npx electron-builder --win
