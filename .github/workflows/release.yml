@@ -31,34 +31,8 @@ jobs:
           node-version: '20'
           cache: 'npm'
 
-      - name: Ensure Visual Studio C++ Build Tools
-        shell: pwsh
-        run: |
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $hasVC = $false
-          if (Test-Path $vswhere) {
-            $found = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-            if ($found) {
-              Write-Host "Found VS C++ Build Tools at: $found"
-              $hasVC = $true
-            }
-          }
-          if (-not $hasVC) {
-            Write-Host "Installing Visual Studio 2022 Build Tools & C++ workload..."
-            choco install visualstudio2022buildtools -y --no-progress
-            choco install visualstudio2022-workload-vctools -y --no-progress
-          }
-
-      - name: Setup MSVC environment
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Install dependencies & rebuild native modules
-        run: npm ci
-        env:
-          GYP_MSVS_VERSION: '2022'
-          npm_config_msvs_version: '2022'
+      - name: Install dependencies (using node-pty prebuilds)
+        run: npm ci --ignore-scripts
 
       - name: Run syntax check
         run: npm run check
