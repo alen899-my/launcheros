@@ -59,7 +59,7 @@
         "portable"
       ],
       "icon": "assets/icon.ico",
-      "sign": false
+      "signAndEditExecutable": false
     },
     "nsis": {
       "artifactName": "DevLaunch-${version}-Windows-Setup.${ext}",
