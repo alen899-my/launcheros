@@ -22,6 +22,23 @@ The app has three main areas:
 2. **Cards grid** — Project cards with path, command, tags, run/stop buttons
 3. **Terminal panel** — Tabbed terminal with ANSI color output and stdin input
 
+## Download & Install
+
+Pre-built installers for **Windows** and **Ubuntu / Linux** are built automatically via GitHub Actions:
+
+- **GitHub Releases**: Download directly from the repository's **Releases** page:
+  - **Windows**: `DevLaunch-<version>-Windows-Setup.exe` (installer) or `DevLaunch-<version>-Windows-Portable.exe`
+  - **Ubuntu / Debian**: `DevLaunch-<version>-Ubuntu-amd64.deb` (`sudo apt install ./DevLaunch-*.deb`)
+  - **Other Linux distros**: `DevLaunch-<version>-Linux-x86_64.AppImage` (`chmod +x DevLaunch-*.AppImage && ./DevLaunch-*.AppImage`)
+- **Latest `main` builds**: Open the **Actions** tab → latest **Build and Release** run → download **DevLaunch-Windows** or **DevLaunch-Linux-Ubuntu** from **Artifacts**.
+
+To publish a new GitHub Release:
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+*(Or trigger **Build and Release → Run workflow** in GitHub Actions with a release tag.)*
+
 ## Prerequisites
 
 - **Node.js** ≥ 18

@@ -1,21 +1,22 @@
 #terminal-panel {
   height: var(--term-h, 320px);
-  background: #0c0c16;
-  border-top: 1px solid rgba(59, 130, 246, 0.12);
-  box-shadow: 0 -1px 0 rgba(59, 130, 246, 0.08);
+  background: #09090b;
+  border-top: 1px solid var(--border);
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
-  transition: height 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  transition: height 0.22s cubic-bezier(0.4, 0, 0.2, 1);
   min-height: 38px;
   position: relative;
 }
+#terminal-panel.resizing { transition: none; }
 #terminal-panel.collapsed { height: 38px; overflow: hidden; }
+#terminal-panel.maximized { height: calc(100vh - var(--titlebar-h, 40px) - 52px); }
 
 #term-bar {
   height: 36px;
-  background: #14141f;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: #111115;
+  border-bottom: 1px solid var(--border);
   display: flex;
   align-items: center;
   padding: 0 8px;
@@ -24,6 +25,9 @@
   cursor: row-resize;
   user-select: none;
   border-radius: 0;
+}
+#term-bar:hover {
+  border-top: 1px solid rgba(59, 130, 246, 0.45);
 }
 .term-tab-row {
   display: flex;

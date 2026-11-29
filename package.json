@@ -5,11 +5,12 @@
   "main": "src/main/main.js",
   "scripts": {
     "postinstall": "electron-rebuild",
+    "check": "node --check src/main/main.js && node --check src/preload/preload.js && node --check src/renderer/scripts/app.js",
     "start": "electron .",
     "dev": "electron . --dev",
-    "build:linux": "electron-builder --linux",
-    "build:win": "electron-builder --win",
-    "build:all": "electron-builder --linux --win"
+    "build:linux": "electron-builder --linux --x64",
+    "build:win": "electron-builder --win --x64",
+    "build:all": "electron-builder --linux --win --x64"
   },
   "build": {
     "appId": "com.devlaunch.app",
@@ -22,13 +23,35 @@
       "assets/**/*",
       "package.json"
     ],
+    "asarUnpack": [
+      "node_modules/node-pty/**/*"
+    ],
     "linux": {
       "target": [
         "deb",
         "AppImage"
       ],
       "category": "Development",
-      "icon": "assets/icon.png"
+      "icon": "assets/icon.png",
+      "maintainer": "DevLaunch <dev@devlaunch.app>",
+      "synopsis": "Project launcher & terminal manager for developers"
+    },
+    "deb": {
+      "artifactName": "DevLaunch-${version}-Ubuntu-amd64.${ext}",
+      "depends": [
+        "libgtk-3-0",
+        "libnotify4",
+        "libnss3",
+        "libxss1",
+        "libxtst6",
+        "xdg-utils",
+        "libatspi2.0-0",
+        "libuuid1",
+        "libsecret-1-0"
+      ]
+    },
+    "appImage": {
+      "artifactName": "DevLaunch-${version}-Linux-x86_64.${ext}"
     },
     "win": {
       "target": [
@@ -39,8 +62,14 @@
       "sign": false
     },
     "nsis": {
+      "artifactName": "DevLaunch-${version}-Windows-Setup.${ext}",
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    },
+    "portable": {
+      "artifactName": "DevLaunch-${version}-Windows-Portable.${ext}"
     }
   },
   "keywords": [

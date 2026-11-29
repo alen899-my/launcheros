@@ -185,19 +185,42 @@ const runningProcesses = new Map(); // projectId → { proc, pid }
 const userStopped = new Set(); // projectIds where user requested stop
 
 function killProcessTree(pid) {
-  if (!pid) return
-  let children = []
-  try {
-    const out = require('child_process').execSync(`ps -o pid= --ppid ${pid} 2>/dev/null`, { timeout: 2000, encoding: 'utf8' })
-    children = out.trim().split('\n').filter(Boolean).map(c => parseInt(c, 10))
-  } catch (e) {}
-  for (const child of children) killProcessTree(child)
-  try {
-    process.kill(pid, 'SIGTERM')
+  if (!pid) return Promise.resolve();
+  const { execFile } = require('child_process');
+
+  if (process.platform === 'win32') {
+    return new Promise((resolve) => {
+      execFile('taskkill', ['/pid', String(pid), '/T', '/F'], { windowsHide: true, timeout: 5000 }, () => {
+        resolve();
+      });
+    });
+  }
+
+  return new Promise((resolve) => {
+    const collectDescendants = (parentPid) => {
+      try {
+        const out = require('child_process').execSync(`pgrep -P ${parentPid} 2>/dev/null`, {
+          timeout: 1500,
+          encoding: 'utf8',
+        });
+        const children = out.trim().split('\n').filter(Boolean).map((c) => parseInt(c, 10));
+        return children.flatMap((c) => [...collectDescendants(c), c]);
+      } catch {
+        return [];
+      }
+    };
+
+    const pids = [...collectDescendants(pid), pid];
+    for (const p of pids) {
+      try { process.kill(p, 'SIGTERM'); } catch {}
+    }
     setTimeout(() => {
-      try { process.kill(pid, 'SIGKILL') } catch (e) {}
-    }, 1500)
-  } catch (e) {}
+      for (const p of pids) {
+        try { process.kill(p, 'SIGKILL'); } catch {}
+      }
+      resolve();
+    }, 800);
+  });
 }
 
 // ─── Window ───────────────────────────────────────────────────────────────────
@@ -227,14 +250,6 @@ function createWindow() {
       userStopped.add(id);
       try { proc.kill(); } catch (e) {}
       killProcessTree(pid);
-    }
-    if (mockServerInstance) {
-      for (const socket of mockServerSockets) {
-        try { socket.destroy(); } catch (e) {}
-      }
-      mockServerSockets.clear();
-      try { mockServerInstance.close(); } catch (e) {}
-      mockServerInstance = null;
     }
     mainWindow = null;
   });
@@ -290,94 +305,148 @@ ipcMain.handle('shell:openExternal', (_e, url) => {
   shell.openExternal(url);
 });
 
-// Helper to construct environment variables, auto-detecting and activating local virtual environments (venv)
+// Helper to construct environment variables for web, mobile, Python, and native toolchains
 function getProjectEnv(workDir, isWindows) {
   const projectEnv = { ...process.env };
-  const pathsToSearch = ['.venv', 'venv'];
-  for (const venvDir of pathsToSearch) {
+  const sep = isWindows ? ';' : ':';
+  const pathKey = isWindows
+    ? Object.keys(projectEnv).find((k) => k.toLowerCase() === 'path') || 'Path'
+    : 'PATH';
+
+  const extraPaths = [];
+
+  // 1. Project-local node_modules/.bin
+  const localNodeBin = path.join(workDir, 'node_modules', '.bin');
+  if (fs.existsSync(localNodeBin)) extraPaths.push(localNodeBin);
+
+  // 2. Python virtual environments (.venv, venv, env)
+  for (const venvDir of ['.venv', 'venv', 'env']) {
     const venvPath = path.join(workDir, venvDir);
     if (fs.existsSync(venvPath)) {
       const binDir = isWindows ? path.join(venvPath, 'Scripts') : path.join(venvPath, 'bin');
       if (fs.existsSync(binDir)) {
-        const pathKey = isWindows ? 'Path' : 'PATH';
-        const sep = isWindows ? ';' : ':';
-        let foundPathKey = pathKey;
-        if (isWindows) {
-          const keys = Object.keys(projectEnv);
-          const matched = keys.find(k => k.toLowerCase() === 'path');
-          if (matched) foundPathKey = matched;
-        }
-        const originalPath = projectEnv[foundPathKey] || '';
-        projectEnv[foundPathKey] = binDir + sep + originalPath;
+        extraPaths.push(binDir);
         projectEnv['VIRTUAL_ENV'] = venvPath;
         break;
       }
     }
   }
-  return projectEnv;
-}
 
-// ─── IPC: Run Project ─────────────────────────────────────────────────────────
-ipcMain.on('project:run', (event, { projectId, command, cwd }) => {
-  // Kill existing if running (kill whole process group)
-  if (runningProcesses.has(projectId)) {
-    userStopped.add(projectId);
-    const existing = runningProcesses.get(projectId);
-    try { existing.proc.kill(); } catch (e) {}
-    killProcessTree(existing.pid);
-    runningProcesses.delete(projectId);
-  }
-
-  // Clean stale lock files from previous runs
-  if (cwd) {
-    try {
-      const lockPath = path.join(cwd, '.next', 'dev', 'lock');
-      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
-    } catch (e) {}
-  }
-
-  const isWindows = process.platform === 'win32';
-  const shell_ = isWindows ? 'cmd.exe' : '/bin/bash';
-  const shellArgs = isWindows ? ['/c', command] : ['-l', '-c', command];
-
-  let workDir = cwd;
-  if (!workDir || !fs.existsSync(workDir)) {
-    workDir = os.homedir();
-  }
-
-  const injectPath = path.join(__dirname, 'console-inject.js');
-  const nodeCommands = /\b(node|npm|npx|yarn|pnpm|bun|next|nuxt|vite|vue|ng|react-scripts|nx|tsx|ts-node)\b/;
-  if (nodeCommands.test(command)) {
-    const existingNodeOpts = process.env.NODE_OPTIONS ? process.env.NODE_OPTIONS + ' ' : '';
-    const nodeFlag = existingNodeOpts + '--require "' + injectPath + '"';
-    if (isWindows) {
-      command = 'set NODE_OPTIONS=' + nodeFlag + ' && ' + command;
-    } else {
-      command = 'NODE_OPTIONS="' + nodeFlag + '" ' + command;
+  // 3. Mobile (Android SDK / Flutter) & user toolchains
+  const home = os.homedir();
+  if (isWindows) {
+    const localAppData = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    const androidSdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || path.join(localAppData, 'Android', 'Sdk');
+    if (fs.existsSync(androidSdk)) {
+      if (!projectEnv.ANDROID_HOME) projectEnv.ANDROID_HOME = androidSdk;
+      if (!projectEnv.ANDROID_SDK_ROOT) projectEnv.ANDROID_SDK_ROOT = androidSdk;
+      for (const sub of ['platform-tools', 'emulator', 'cmdline-tools/latest/bin']) {
+        const p = path.join(androidSdk, sub);
+        if (fs.existsSync(p)) extraPaths.push(p);
+      }
+    }
+  } else {
+    const candidateBins = [
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+      path.join(home, '.volta', 'bin'),
+      path.join(home, '.cargo', 'bin'),
+      path.join(home, 'go', 'bin'),
+      path.join(home, 'fvm', 'default', 'bin'),
+      path.join(home, 'flutter', 'bin'),
+      path.join(home, 'Library', 'Android', 'sdk', 'platform-tools'),
+      path.join(home, 'Android', 'Sdk', 'platform-tools'),
+    ];
+    for (const p of candidateBins) {
+      if (fs.existsSync(p)) extraPaths.push(p);
     }
   }
 
-  const projectEnv = getProjectEnv(workDir, isWindows);
+  if (extraPaths.length > 0) {
+    const currentPath = projectEnv[pathKey] || '';
+    const existingSet = new Set(currentPath.split(sep).filter(Boolean));
+    const toPrepend = extraPaths.filter((p) => !existingSet.has(p));
+    if (toPrepend.length > 0) {
+      projectEnv[pathKey] = [...toPrepend, currentPath].filter(Boolean).join(sep);
+    }
+  }
 
-  // Load .env from project directory
+  // Terminal color & unbuffered output defaults
+  if (!projectEnv.TERM) projectEnv.TERM = 'xterm-256color';
+  if (!projectEnv.FORCE_COLOR) projectEnv.FORCE_COLOR = '1';
+  if (!projectEnv.PYTHONUNBUFFERED) projectEnv.PYTHONUNBUFFERED = '1';
+
+  // 4. Load .env from project directory
   const envPath = path.join(workDir, '.env');
   try {
     if (fs.existsSync(envPath)) {
       const raw = fs.readFileSync(envPath, 'utf8');
-      for (const line of raw.split('\n')) {
-        const trimmed = line.trim();
+      for (const rawLine of raw.split(/\r?\n/)) {
+        let trimmed = rawLine.trim();
         if (!trimmed || trimmed.startsWith('#')) continue;
+        if (trimmed.startsWith('export ')) trimmed = trimmed.slice(7).trim();
         const eqIdx = trimmed.indexOf('=');
         if (eqIdx === -1) continue;
         const key = trimmed.slice(0, eqIdx).trim();
         if (!key) continue;
         let val = trimmed.slice(eqIdx + 1).trim();
-        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'")))
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
           val = val.slice(1, -1);
+        }
         projectEnv[key] = val;
       }
     }
   } catch (e) {}
+
+  return projectEnv;
+}
+
+// ─── IPC: Run Project ─────────────────────────────────────────────────────────
+ipcMain.on('project:run', async (event, { projectId, command, cwd }) => {
+  // Kill existing process tree and wait for it to release ports/locks
+  if (runningProcesses.has(projectId)) {
+    userStopped.add(projectId);
+    const existing = runningProcesses.get(projectId);
+    runningProcesses.delete(projectId);
+    try { existing.proc.kill(); } catch (e) {}
+    await killProcessTree(existing.pid);
+  }
+
+  const trimmedCmd = String(command || '').trim();
+  if (!trimmedCmd) {
+    event.sender.send('terminal:data', { projectId, data: '\r\n\x1b[31m✖ No command configured.\x1b[0m\r\n' });
+    event.sender.send('project:status', { projectId, status: 'error', message: 'No command configured' });
+    return;
+  }
+
+  let workDir = cwd ? String(cwd).trim() : '';
+  if (workDir && !fs.existsSync(workDir)) {
+    event.sender.send('terminal:data', {
+      projectId,
+      data: `\r\n\x1b[31m✖ Working directory does not exist: ${workDir}\x1b[0m\r\n`,
+    });
+    event.sender.send('project:status', {
+      projectId,
+      status: 'error',
+      message: `Directory not found: ${workDir}`,
+    });
+    return;
+  }
+  if (!workDir) workDir = os.homedir();
+
+  // Clean stale Next.js dev lock files from previous crashed runs
+  try {
+    const lockPath = path.join(workDir, '.next', 'dev', 'lock');
+    if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+  } catch (e) {}
+
+  const isWindows = process.platform === 'win32';
+  const shell_ = isWindows
+    ? (process.env.ComSpec || 'cmd.exe')
+    : (process.env.SHELL || (process.platform === 'darwin' ? '/bin/zsh' : '/bin/bash'));
+  const shellArgs = isWindows ? ['/d', '/s', '/c', trimmedCmd] : ['-l', '-c', trimmedCmd];
+
+  const projectEnv = getProjectEnv(workDir, isWindows);
 
   if (!pty) {
     event.sender.send('terminal:data', { projectId, data: `\r\n❌ node-pty not available. Run "npx @electron/rebuild" and restart.\r\n` });
@@ -388,9 +457,9 @@ ipcMain.on('project:run', (event, { projectId, command, cwd }) => {
   let proc;
   try {
     proc = pty.spawn(shell_, shellArgs, {
-      name: 'xterm-color',
-      cols: 80,
-      rows: 30,
+      name: 'xterm-256color',
+      cols: 120,
+      rows: 32,
       cwd: workDir,
       env: projectEnv,
     });
@@ -401,24 +470,31 @@ ipcMain.on('project:run', (event, { projectId, command, cwd }) => {
   }
 
   runningProcesses.set(projectId, { proc, pid: proc.pid });
-  event.sender.send('project:status', { projectId, status: 'running', pid: proc.pid });
-  event.sender.send('terminal:data', {
-    projectId,
-    data: `\r\n\x1b[36m▶ Running: ${command}\x1b[0m\r\n\x1b[90mCWD: ${workDir}\x1b[0m\r\n\x1b[90mPID: ${proc.pid}\x1b[0m\r\n${'─'.repeat(50)}\r\n`
-  });
+  if (!event.sender.isDestroyed()) {
+    event.sender.send('project:status', { projectId, status: 'running', pid: proc.pid });
+    event.sender.send('terminal:data', {
+      projectId,
+      data: `\r\n\x1b[36m▶ Running:\x1b[0m ${trimmedCmd}\r\n\x1b[90m  CWD: ${workDir} · PID: ${proc.pid}\x1b[0m\r\n${'─'.repeat(56)}\r\n`
+    });
+  }
 
   let outputBuf = '';
   proc.onData((data) => {
     outputBuf += data;
     if (outputBuf.length > 2000) outputBuf = outputBuf.slice(-500);
-    event.sender.send('terminal:data', { projectId, data });
+    if (!event.sender.isDestroyed()) {
+      event.sender.send('terminal:data', { projectId, data });
+    }
     if (usePg && pool) {
       pool.query('INSERT INTO process_logs (project_id, message) VALUES ($1, $2)', [projectId, data]).catch(() => {});
     }
   });
 
-  proc.on('exit', (exitCode, signal) => {
-    runningProcesses.delete(projectId);
+  proc.onExit(({ exitCode, signal }) => {
+    // Only clear registry if this exact proc is still the active one (prevents restart race)
+    if (runningProcesses.get(projectId)?.proc === proc) {
+      runningProcesses.delete(projectId);
+    }
     if (userStopped.has(projectId)) {
       userStopped.delete(projectId);
       return;
@@ -426,44 +502,51 @@ ipcMain.on('project:run', (event, { projectId, command, cwd }) => {
     const code = exitCode !== null && exitCode !== undefined ? exitCode : (signal !== null && signal !== undefined ? `signal ${signal}` : '?');
     const isError = exitCode !== null && exitCode !== 0 && exitCode !== undefined;
     const color = isError ? '\x1b[31m' : '\x1b[32m';
-    const exitMsg = isError ? (outputBuf.slice(-200).replace(/\n/g, ' ').trim() || `Exit code ${code}`) : '';
-    event.sender.send('terminal:data', {
-      projectId,
-      data: `\r\n${'─'.repeat(50)}\r\n${color}◼ Process exited with code ${code}\x1b[0m\r\n`
-    });
-    event.sender.send('project:status', {
-      projectId,
-      status: isError ? 'error' : 'stopped',
-      message: exitMsg
-    });
+    const exitMsg = isError ? (outputBuf.slice(-200).replace(/\x1b\[[0-9;]*m/g, '').replace(/\s+/g, ' ').trim() || `Exit code ${code}`) : '';
+    if (!event.sender.isDestroyed()) {
+      event.sender.send('terminal:data', {
+        projectId,
+        data: `\r\n${'─'.repeat(56)}\r\n${color}◼ Process exited with code ${code}\x1b[0m\r\n`
+      });
+      event.sender.send('project:status', {
+        projectId,
+        status: isError ? 'error' : 'stopped',
+        message: exitMsg
+      });
+    }
   });
 });
 
 // ─── IPC: Stop Project ────────────────────────────────────────────────────────
-ipcMain.on('project:stop', (event, { projectId }) => {
+ipcMain.on('project:stop', async (event, { projectId }) => {
   if (runningProcesses.has(projectId)) {
     userStopped.add(projectId);
     const { proc, pid } = runningProcesses.get(projectId);
-    try { proc.kill(); } catch (e) {}
-    killProcessTree(pid);
     runningProcesses.delete(projectId);
-    event.sender.send('project:status', { projectId, status: 'stopped' });
-    event.sender.send('terminal:data', { projectId, data: '\r\n\x1b[33m⚡ Process stopped by user\x1b[0m\r\n' });
+    try { proc.kill(); } catch (e) {}
+    await killProcessTree(pid);
+    if (!event.sender.isDestroyed()) {
+      event.sender.send('project:status', { projectId, status: 'stopped' });
+      event.sender.send('terminal:data', { projectId, data: '\r\n\x1b[33m⚡ Process stopped by user\x1b[0m\r\n' });
+    }
   }
 });
 
 // ─── IPC: Stop All ─────────────────────────────────────────────────────────────
-ipcMain.handle('project:stopAll', () => {
-  for (const [projectId, { proc, pid }] of runningProcesses) {
-    userStopped.add(projectId);
-    try { proc.kill(); } catch (e) {}
-    killProcessTree(pid);
-    runningProcesses.delete(projectId);
-    if (mainWindow) {
-      mainWindow.webContents.send('project:status', { projectId, status: 'stopped' });
-      mainWindow.webContents.send('terminal:data', { projectId, data: '\r\n\x1b[33m⚡ Stopped by user (batch)\x1b[0m\r\n' });
-    }
-  }
+ipcMain.handle('project:stopAll', async () => {
+  const entries = [...runningProcesses.entries()];
+  runningProcesses.clear();
+  await Promise.all(
+    entries.map(async ([projectId, { proc, pid }]) => {
+      userStopped.add(projectId);
+      try { proc.kill(); } catch (e) {}
+      await killProcessTree(pid);
+      if (mainWindow && !mainWindow.webContents.isDestroyed()) {
+        mainWindow.webContents.send('project:status', { projectId, status: 'stopped' });
+        mainWindow.webContents.send('terminal:data', { projectId, data: '\r\n\x1b[33m⚡ Stopped by user (batch)\x1b[0m\r\n' });
+      }
+    })
+  );
   return true;
 });
 
@@ -663,31 +746,80 @@ ipcMain.handle('monitor:getSystemStats', () => {
 
 // ─── IPC: Kill processes on a port ─────────────────────────────────────────────
 ipcMain.handle('project:killPort', async (_e, port) => {
+  const portNum = parseInt(port, 10);
+  if (!Number.isInteger(portNum) || portNum <= 0 || portNum > 65535) return false;
+  const { execFileSync, execSync } = require('child_process');
+
   try {
-    require('child_process').execSync(`fuser -k ${port}/tcp 2>/dev/null || lsof -ti:${port} | xargs kill -9 2>/dev/null`, { timeout: 5000 });
+    if (process.platform === 'win32') {
+      const out = execSync('netstat -ano -p tcp', { encoding: 'utf8', windowsHide: true, timeout: 4000 });
+      const pids = new Set();
+      for (const line of out.split(/\r?\n/)) {
+        if (!/LISTENING/i.test(line)) continue;
+        const parts = line.trim().split(/\s+/);
+        if (parts.length < 5) continue;
+        const localAddr = parts[1] || '';
+        const pid = parts[parts.length - 1];
+        if (localAddr.endsWith(`:${portNum}`) && /^\d+$/.test(pid) && pid !== '0') {
+          pids.add(pid);
+        }
+      }
+      for (const pid of pids) {
+        try { execFileSync('taskkill', ['/pid', pid, '/T', '/F'], { windowsHide: true, timeout: 4000 }); } catch {}
+      }
+      return pids.size > 0;
+    }
+
+    execSync(`fuser -k ${portNum}/tcp 2>/dev/null || lsof -ti:${portNum} | xargs kill -9 2>/dev/null`, { timeout: 5000 });
     return true;
-  } catch (e) { return false; }
+  } catch {
+    return false;
+  }
 });
 
-// ─── IPC: Detect ports in use on the system ────────────────────────────────────
+// ─── IPC: Detect listening ports in use on the system ─────────────────────────
 ipcMain.handle('project:getUsedPorts', () => {
-  const ports = []
+  const ports = new Set();
+  const { execSync } = require('child_process');
+
   try {
-    const tcp = fs.readFileSync('/proc/net/tcp', 'utf8')
-    const lines = tcp.split('\n').slice(1)
-    for (const line of lines) {
-      if (!line.trim()) continue
-      const parts = line.trim().split(/\s+/)
-      if (parts.length < 2) continue
-      const localAddr = parts[1]
-      if (!localAddr) continue
-      const portHex = localAddr.split(':')[1]
-      if (!portHex) continue
-      const port = parseInt(portHex, 16)
-      if (port > 0 && port <= 65535 && !ports.includes(port)) ports.push(port)
+    if (process.platform === 'win32') {
+      const out = execSync('netstat -ano -p tcp', { encoding: 'utf8', windowsHide: true, timeout: 4000 });
+      for (const line of out.split(/\r?\n/)) {
+        if (!/LISTENING/i.test(line)) continue;
+        const parts = line.trim().split(/\s+/);
+        if (parts.length < 4) continue;
+        const localAddr = parts[1] || '';
+        const lastColon = localAddr.lastIndexOf(':');
+        if (lastColon === -1) continue;
+        const port = parseInt(localAddr.slice(lastColon + 1), 10);
+        if (port > 0 && port <= 65535) ports.add(port);
+      }
+    } else if (process.platform === 'darwin') {
+      const out = execSync('lsof -iTCP -sTCP:LISTEN -n -P 2>/dev/null', { encoding: 'utf8', timeout: 4000 });
+      for (const line of out.split('\n').slice(1)) {
+        const match = line.match(/:(\d+)\s+\(LISTEN\)/);
+        if (match) {
+          const port = parseInt(match[1], 10);
+          if (port > 0 && port <= 65535) ports.add(port);
+        }
+      }
+    } else {
+      const tcp = fs.readFileSync('/proc/net/tcp', 'utf8');
+      for (const line of tcp.split('\n').slice(1)) {
+        if (!line.trim()) continue;
+        const parts = line.trim().split(/\s+/);
+        // State 0A = TCP_LISTEN (ignore TIME_WAIT / ESTABLISHED)
+        if (parts.length < 4 || parts[3] !== '0A') continue;
+        const portHex = (parts[1] || '').split(':')[1];
+        if (!portHex) continue;
+        const port = parseInt(portHex, 16);
+        if (port > 0 && port <= 65535) ports.add(port);
+      }
     }
-  } catch (e) {}
-  return ports
+  } catch {}
+
+  return [...ports];
 });
 
 ipcMain.handle('monitor:getProcessStats', async () => {
@@ -1022,383 +1154,6 @@ ipcMain.handle('git:getToken', async () => {
     return settings.githubToken || '';
   } catch (e) {
     return '';
-  }
-});
-
-// ─── IPC: Developer Toolbox Command Runner & Storage ─────────────────────────────────
-const runningToolboxProcesses = new Map();
-
-ipcMain.on('toolbox:run', (event, { commandId, command }) => {
-  if (runningToolboxProcesses.has(commandId)) {
-    const existing = runningToolboxProcesses.get(commandId);
-    try { existing.proc.kill(); } catch (e) {}
-    killProcessTree(existing.pid);
-    runningToolboxProcesses.delete(commandId);
-  }
-
-  const isWindows = process.platform === 'win32';
-  const shell_ = isWindows ? 'cmd.exe' : '/bin/bash';
-  const shellArgs = isWindows ? ['/c', command] : ['-l', '-c', command];
-
-  if (!pty) {
-    event.sender.send('toolbox:data', { commandId, data: `\r\n❌ Terminal runner not available. Run "npx @electron/rebuild" and restart.\r\n` });
-    return;
-  }
-
-  try {
-    const proc = pty.spawn(shell_, shellArgs, {
-      name: 'xterm-color',
-      cols: 80,
-      rows: 24,
-      cwd: os.homedir(),
-      env: { ...process.env, TERM: 'xterm-256color' }
-    });
-
-    runningToolboxProcesses.set(commandId, { proc, pid: proc.pid });
-
-    proc.onData(data => {
-      if (!event.sender.isDestroyed()) {
-        event.sender.send('toolbox:data', { commandId, data });
-      }
-    });
-
-    proc.onExit(({ exitCode }) => {
-      runningToolboxProcesses.delete(commandId);
-      if (!event.sender.isDestroyed()) {
-        event.sender.send('toolbox:data', { commandId, data: `\r\n\r\n[Process exited with code ${exitCode}]\r\n` });
-      }
-    });
-  } catch (err) {
-    if (!event.sender.isDestroyed()) {
-      event.sender.send('toolbox:data', { commandId, data: `\r\n❌ Failed to execute: ${err.message}\r\n` });
-    }
-  }
-});
-
-ipcMain.on('toolbox:stop', (_e, { commandId }) => {
-  if (runningToolboxProcesses.has(commandId)) {
-    const entry = runningToolboxProcesses.get(commandId);
-    try { entry.proc.kill(); } catch (e) {}
-    killProcessTree(entry.pid);
-    runningToolboxProcesses.delete(commandId);
-  }
-});
-
-ipcMain.handle('toolbox:load', async () => {
-  try {
-    const data = readJson('toolbox.json');
-    if (data) return data;
-    // Default commands and snippets
-    const defaultData = {
-      commands: [
-        { id: 'cmd_docker_prune', name: 'Prune Docker System', desc: 'Clear unused docker containers, networks, and images.', command: 'docker system prune -f' },
-        { id: 'cmd_npm_clear', name: 'Clear NPM Cache', desc: 'Flush npm cache to resolve build issues.', command: 'npm cache clean --force' },
-        { id: 'cmd_dns_flush', name: 'Flush DNS Cache', desc: 'Clears system DNS resolver cache.', command: process.platform === 'win32' ? 'ipconfig /flushdns' : 'sudo dscacheutil -flushcache' },
-        { id: 'cmd_check_ip', name: 'Check Local IP', desc: 'Display active network IP addresses.', command: process.platform === 'win32' ? 'ipconfig' : 'ifconfig' }
-      ],
-      snippets: [
-        { id: 'snip_docker_compose', name: 'Docker Compose Node.js Template', desc: 'Basic docker-compose service configuration.', lang: 'yaml', code: `version: '3.8'\nservices:\n  app:\n    image: node:18-alpine\n    ports:\n      - "3000:3000"\n    volumes:\n      - .:/app\n    working_dir: /app\n    command: npm run dev` },
-        { id: 'snip_gitignore', name: 'Standard Node.js .gitignore', desc: 'Typical gitignore rules for javascript projects.', lang: 'text', code: `node_modules/\n.env*\n.DS_Store\ndist/\nbuild/\nnpm-debug.log*` }
-      ]
-    };
-    writeJson('toolbox.json', defaultData);
-    return defaultData;
-  } catch (e) {
-    return { commands: [], snippets: [] };
-  }
-});
-
-ipcMain.handle('toolbox:save', async (_e, data) => {
-  try {
-    writeJson('toolbox.json', data);
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
-});
-
-// ─── IPC: API Client Request Tester ───────────────────────────────────────────
-ipcMain.handle('api:request', async (_e, { method, url, headers, body }) => {
-  try {
-    const options = {
-      method: method || 'GET',
-      headers: headers || {},
-    };
-
-    if (['POST', 'PUT', 'PATCH', 'DELETE'].includes(method) && body) {
-      options.body = body;
-    }
-
-    const startTime = Date.now();
-    const response = await fetch(url, options);
-    const duration = Date.now() - startTime;
-    const responseText = await response.text();
-
-    const respHeaders = {};
-    response.headers.forEach((value, key) => {
-      respHeaders[key] = value;
-    });
-
-    return {
-      ok: true,
-      status: response.status,
-      statusText: response.statusText,
-      headers: respHeaders,
-      body: responseText,
-      duration
-    };
-  } catch (err) {
-    return {
-      ok: false,
-      error: err.message
-    };
-  }
-});
-
-ipcMain.handle('api:loadHistory', async () => {
-  try {
-    const history = readJson('api_history.json');
-    return history || [];
-  } catch (e) {
-    return [];
-  }
-});
-
-ipcMain.handle('api:saveHistory', async (_e, history) => {
-  try {
-    writeJson('api_history.json', history);
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e.message };
-  }
-});
-
-// ─── IPC: Database SQL Explorer ──────────────────────────────────────────────
-let explorerPool = null;
-
-ipcMain.handle('db:connect', async (_e, connectionString) => {
-  if (explorerPool) {
-    try { await explorerPool.end(); } catch (e) {}
-    explorerPool = null;
-  }
-
-  try {
-    const { Pool } = require('pg');
-    const pool = new Pool({
-      connectionString,
-      connectionTimeoutMillis: 5000,
-    });
-
-    const client = await pool.connect();
-    client.release();
-
-    explorerPool = pool;
-    return { ok: true };
-  } catch (err) {
-    return { ok: false, error: err.message };
-  }
-});
-
-ipcMain.handle('db:getTables', async () => {
-  if (!explorerPool) {
-    return { ok: false, error: 'No active database connection' };
-  }
-
-  try {
-    const res = await explorerPool.query(`
-      SELECT table_name 
-      FROM information_schema.tables 
-      WHERE table_schema = 'public' 
-      ORDER BY table_name;
-    `);
-    return { ok: true, tables: res.rows.map(r => r.table_name) };
-  } catch (err) {
-    return { ok: false, error: err.message };
-  }
-});
-
-ipcMain.handle('db:execute', async (_e, sql) => {
-  if (!explorerPool) {
-    return { ok: false, error: 'No active database connection' };
-  }
-
-  try {
-    const startTime = Date.now();
-    const res = await explorerPool.query(sql);
-    const duration = Date.now() - startTime;
-
-    const rows = Array.isArray(res.rows) ? res.rows : [];
-    const fields = Array.isArray(res.fields) ? res.fields.map(f => f.name) : [];
-
-    return {
-      ok: true,
-      rows,
-      fields,
-      rowCount: res.rowCount,
-      command: res.command,
-      duration
-    };
-  } catch (err) {
-    return { ok: false, error: err.message };
-  }
-});
-
-ipcMain.handle('db:disconnect', async () => {
-  if (explorerPool) {
-    try {
-      await explorerPool.end();
-    } catch (e) {}
-    explorerPool = null;
-  }
-  return { ok: true };
-});
-
-// ─── IPC: Mock HTTP Server & Webhook Inspector ───────────────────────────
-let mockServerInstance = null;
-const mockServerSockets = new Set();
-
-ipcMain.handle('mock-server:start', async (event, port, endpoints) => {
-  if (mockServerInstance) {
-    for (const socket of mockServerSockets) {
-      try { socket.destroy(); } catch (e) {}
-    }
-    mockServerSockets.clear();
-    try {
-      await new Promise((resolve) => mockServerInstance.close(resolve));
-    } catch (e) {}
-    mockServerInstance = null;
-  }
-
-  const http = require('http');
-  const url = require('url');
-
-  mockServerInstance = http.createServer((req, res) => {
-    const parsedUrl = url.parse(req.url, true);
-    const reqPath = parsedUrl.pathname || '/';
-    const reqMethod = req.method ? req.method.toUpperCase() : 'GET';
-
-    // Find configured endpoint
-    const match = endpoints.find(ep => {
-      const epPath = ep.path.trim().startsWith('/') ? ep.path.trim() : '/' + ep.path.trim();
-      const matchPath = reqPath.trim();
-      return epPath.toLowerCase() === matchPath.toLowerCase() && ep.method.toUpperCase() === reqMethod;
-    });
-
-    let bodyChunks = [];
-    req.on('data', chunk => {
-      bodyChunks.push(chunk);
-    });
-
-    req.on('end', () => {
-      const rawBody = Buffer.concat(bodyChunks).toString();
-      const startTime = Date.now();
-
-      const respond = () => {
-        const duration = Date.now() - startTime;
-        const clientIp = req.socket.remoteAddress || req.headers['x-forwarded-for'] || '127.0.0.1';
-        const statusCode = match ? parseInt(match.statusCode, 10) || 200 : 404;
-
-        // Construct response headers
-        let resHeaders = { 'Content-Type': 'application/json' };
-        if (match && Array.isArray(match.headers)) {
-          resHeaders = {};
-          match.headers.forEach(h => {
-            if (h.key && h.key.trim()) {
-              resHeaders[h.key.trim()] = h.value || '';
-            }
-          });
-        }
-
-        // Send telemetry payload to renderer
-        if (mainWindow && !mainWindow.webContents.isDestroyed()) {
-          mainWindow.webContents.send('mock-server:request', {
-            id: Date.now().toString(36) + Math.random().toString(36).slice(2),
-            timestamp: Date.now(),
-            method: reqMethod,
-            url: req.url,
-            path: reqPath,
-            query: parsedUrl.query || {},
-            headers: req.headers || {},
-            body: rawBody,
-            clientIp,
-            duration,
-            statusCode,
-          });
-        }
-
-        res.writeHead(statusCode, resHeaders);
-        if (match) {
-          res.end(match.body || '');
-        } else {
-          res.end(JSON.stringify({ error: `Mock endpoint for ${reqMethod} ${reqPath} not found` }));
-        }
-      };
-
-      const delay = match ? parseInt(match.delay, 10) || 0 : 0;
-      if (delay > 0) {
-        setTimeout(respond, delay);
-      } else {
-        respond();
-      }
-    });
-  });
-
-  mockServerInstance.on('connection', socket => {
-    mockServerSockets.add(socket);
-    socket.on('close', () => {
-      mockServerSockets.delete(socket);
-    });
-  });
-
-  return new Promise((resolve) => {
-    mockServerInstance.on('error', (err) => {
-      mockServerInstance = null;
-      resolve({ ok: false, error: err.message });
-    });
-    mockServerInstance.listen(port, () => {
-      resolve({ ok: true, port });
-    });
-  });
-});
-
-ipcMain.handle('mock-server:stop', async () => {
-  if (!mockServerInstance) return { ok: true };
-
-  for (const socket of mockServerSockets) {
-    try { socket.destroy(); } catch (e) {}
-  }
-  mockServerSockets.clear();
-
-  return new Promise((resolve) => {
-    mockServerInstance.close(() => {
-      mockServerInstance = null;
-      resolve({ ok: true });
-    });
-  });
-});
-
-ipcMain.handle('mock-server:status', () => {
-  return {
-    running: mockServerInstance !== null,
-    port: mockServerInstance ? mockServerInstance.address()?.port : null
-  };
-});
-
-ipcMain.handle('mock-server:load', () => {
-  try {
-    const data = readJson('mock_server.json');
-    return data || { port: 4000, endpoints: [] };
-  } catch (e) {
-    return { port: 4000, endpoints: [] };
-  }
-});
-
-ipcMain.handle('mock-server:save', (_e, data) => {
-  try {
-    writeJson('mock_server.json', data);
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: e.message };
   }
 });
 

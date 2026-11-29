@@ -1,6 +1,7 @@
 import { projects } from './state.js'
+import { createXtermInstance } from './xterm-helper.js'
 
-const shellInstances = new Map() // projectId -> { term, fitAddon }
+const shellInstances = new Map() // projectId -> { term, fitAddon, fitAndNotify, dispose }
 const shellBuffers = new Map() // projectId -> string (stashed data)
 const openShells = new Set()
 let activeShellId = null
@@ -8,6 +9,7 @@ let activeShellId = null
 export function getActiveShellId() { return activeShellId }
 
 export function writeToShell(projectId, data) {
+  if (!data) return
   const instance = shellInstances.get(projectId)
   if (instance) {
     instance.term.write(data)
@@ -20,66 +22,19 @@ export function writeToShell(projectId, data) {
 function initShellInstance(id, container) {
   if (shellInstances.has(id)) return shellInstances.get(id)
 
-  const term = new window.Terminal({
-    theme: {
-      background: '#09090b', // --card color
-      foreground: '#fafafa', // --foreground
-      cursor: '#3b82f6', // --accent-blue
-      selectionBackground: 'rgba(59, 130, 246, 0.3)',
-      black: '#000000',
-      red: '#ef4444',
-      green: '#22c55e',
-      yellow: '#eab308',
-      blue: '#3b82f6',
-      magenta: '#c678dd',
-      cyan: '#06b6d4',
-      white: '#fafafa',
-      brightBlack: '#4f4f56',
-      brightRed: '#ef4444',
-      brightGreen: '#22c55e',
-      brightYellow: '#eab308',
-      brightBlue: '#3b82f6',
-      brightMagenta: '#c678dd',
-      brightCyan: '#06b6d4',
-      brightWhite: '#ffffff'
-    },
-    cursorBlink: true,
-    fontFamily: 'JetBrains Mono, Fira Code, monospace',
-    fontSize: 12,
-    allowProposedApi: true
+  const instance = createXtermInstance(container, {
+    onInput: (data) => window.electronAPI.shellInput({ projectId: id, data }),
+    onResize: ({ cols, rows }) => window.electronAPI.shellResize({ projectId: id, cols, rows }),
   })
 
-  const FitAddonClass = window.FitAddon?.FitAddon || window.FitAddon
-  const fitAddon = new FitAddonClass()
-  term.loadAddon(fitAddon)
-
-  term.open(container)
-  
-  setTimeout(() => {
-    try {
-      fitAddon.fit()
-      window.electronAPI.shellResize({ projectId: id, cols: term.cols, rows: term.rows })
-    } catch (e) {}
-  }, 100)
-
-  // Send keystrokes directly to shell pty stream
-  term.onData(data => {
-    window.electronAPI.shellInput({ projectId: id, data })
-  })
-
-  // Resize pty on terminal bounds change
-  term.onResize(({ cols, rows }) => {
-    window.electronAPI.shellResize({ projectId: id, cols, rows })
-  })
-
-  shellInstances.set(id, { term, fitAddon })
+  shellInstances.set(id, instance)
 
   if (shellBuffers.has(id)) {
-    term.write(shellBuffers.get(id))
+    instance.term.write(shellBuffers.get(id))
     shellBuffers.delete(id)
   }
 
-  return { term, fitAddon }
+  return instance
 }
 
 export function openShell(projectId) {
@@ -141,7 +96,7 @@ export function closeShell(projectId) {
   
   const instance = shellInstances.get(projectId)
   if (instance) {
-    instance.term.dispose()
+    instance.dispose()
     shellInstances.delete(projectId)
   }
   shellBuffers.delete(projectId)
@@ -172,10 +127,8 @@ export function switchShell(projectId) {
   const instance = shellInstances.get(projectId)
   if (instance) {
     setTimeout(() => {
-      try {
-        instance.fitAddon.fit()
-        instance.term.focus()
-      } catch (e) {}
+      instance.fitAndNotify()
+      instance.term.focus()
     }, 50)
   }
 }
@@ -250,18 +203,8 @@ export function startShellView() {
 }
 
 export function stopShellView() {
-  activeShellId = null
+  // Keep activeShellId so returning to Shell restores the active tab
 }
-
-// Window resize listener
-window.addEventListener('resize', () => {
-  if (activeShellId) {
-    const instance = shellInstances.get(activeShellId)
-    if (instance) {
-      try { instance.fitAddon.fit() } catch (e) {}
-    }
-  }
-})
 
 function esc(str) {
   return String(str || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')

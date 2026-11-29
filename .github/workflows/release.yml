@@ -6,75 +6,105 @@ on:
       - main
     tags:
       - 'v*'
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional release tag (e.g. v1.0.0) to publish a GitHub Release'
+        required: false
+        type: string
 
 permissions:
   contents: write
 
 jobs:
   build-windows:
+    name: Build Windows (.exe)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '20'
+          cache: 'npm'
 
-      - name: Install dependencies
-        run: npm install
+      - name: Install dependencies & rebuild native modules
+        run: npm ci
 
-      - name: Build Windows installer
+      - name: Run syntax check
+        run: npm run check
+
+      - name: Build Windows installers (NSIS + Portable)
         run: npx electron-builder --win --x64 --publish=never
 
-      - name: Upload artifacts
+      - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
-        if: success()
+        if: github.event_name != 'pull_request'
         with:
-          name: windows-installer
+          name: DevLaunch-Windows
           path: dist/*.exe
+          if-no-files-found: error
 
   build-linux:
+    name: Build Ubuntu / Linux (.deb & .AppImage)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: '20'
+          cache: 'npm'
 
-      - name: Install system dependencies
-        run: sudo apt-get update && sudo apt-get install -y fakeroot libfuse2
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential python3 fakeroot dpkg
+          sudo apt-get install -y libfuse2t64 || sudo apt-get install -y libfuse2
 
-      - name: Install dependencies
-        run: npm install
+      - name: Install dependencies & rebuild native modules
+        run: npm ci
 
-      - name: Build Linux packages
+      - name: Run syntax check
+        run: npm run check
+
+      - name: Build Linux packages (.deb & .AppImage)
         run: npx electron-builder --linux --x64 --publish=never
 
-      - name: Upload artifacts
+      - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
-        if: success()
+        if: github.event_name != 'pull_request'
         with:
-          name: linux-installer
+          name: DevLaunch-Linux-Ubuntu
           path: |
             dist/*.deb
             dist/*.AppImage
+          if-no-files-found: error
 
   create-release:
+    name: Publish GitHub Release
     needs: [build-windows, build-linux]
     runs-on: ubuntu-latest
-    if: success() && startsWith(github.ref, 'refs/tags/v')
+    if: >
+      success() && (
+        startsWith(github.ref, 'refs/tags/v') ||
+        (github.event_name == 'workflow_dispatch' && github.event.inputs.release_tag != '')
+      )
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
 
-      - name: Create Release
+      - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.event.inputs.release_tag || github.ref_name }}
+          name: DevLaunch ${{ github.event.inputs.release_tag || github.ref_name }}
           files: |
-            artifacts/windows-installer/*.exe
-            artifacts/linux-installer/*.deb
-            artifacts/linux-installer/*.AppImage
+            artifacts/DevLaunch-Windows/*.exe
+            artifacts/DevLaunch-Linux-Ubuntu/*.deb
+            artifacts/DevLaunch-Linux-Ubuntu/*.AppImage
           generate_release_notes: true
